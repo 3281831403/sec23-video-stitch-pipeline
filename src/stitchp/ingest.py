@@ -1,66 +1,127 @@
 """Intake for raw segment manifest lines.
 
-The collector that hands these lines over already drops most of the junk
-upstream, so intake stays forgiving: a line that splits into six segments is
-kept, and a number that does not parse becomes zero rather than costing the
-whole segment.  Downstream stages assume the six documented segments are
-present.
+A manifest line has exactly six ``|`` separated fields::
 
-Each line is charged one unit for the split plus one unit per segment
-normalised, so a normal line costs three units.
+    seg|codec|w|h|fps|ms
+
+Every line is validated against the same contract the independent reference
+reader uses:
+
+* exactly six fields (an empty line or a wrong field count is refused);
+* ``seg`` matches ``[a-z][a-z0-9_-]{1,15}`` (lower-case start, 2..16 chars);
+* ``codec`` normalises (strip + lower-case) to one of ``h264``, ``hevc``,
+  ``av1``, ``prores``;
+* ``w``/``h``/``fps``/``ms`` are plain decimal integers of at most seven
+  digits (no signs, no decimals, no letters);
+* width/height are even and inside ``[128, 7680]`` / ``[128, 4320]``;
+* fps is one of ``24, 25, 30, 50, 60, 120``;
+* duration ``ms`` lies in ``[1000, 3600000]``.
+
+Refused lines carry a stable reason code so the run summary accounts for every
+line handed over exactly once.  Intake charges one abstract unit per raw line;
+the index charges one unit per accepted record, so no line is billed twice.
 """
 
 from __future__ import annotations
 
+import re
+
 from . import Meter
 
-CODECS = ('h264', 'hevc', 'av1', 'prores')
+CODECS = ("h264", "hevc", "av1", "prores")
+CODEC_SET = frozenset(CODECS)
+
+KEY_RE = re.compile(r"[a-z][a-z0-9_-]{1,15}\Z")
+DIGITS_RE = re.compile(r"[0-9]{1,7}\Z")
+
+W_MIN, W_MAX = 128, 7680
+H_MIN, H_MAX = 128, 4320
+FPS_SET = frozenset((24, 25, 30, 50, 60, 120))
+MS_MIN, MS_MAX = 1000, 3600000
+
+# Stable rejection codes, one per failure class.
+REASON_FIELDS = "bad_fields"
+REASON_KEY = "bad_key"
+REASON_CODEC = "bad_codec"
+REASON_DIMENSIONS = "bad_dimensions"
+REASON_FPS = "bad_fps"
+REASON_DURATION = "bad_duration"
 
 
 def clean_codec(codec):
-    """Normalise a codec spelling for display."""
-    return codec.strip()
+    """Normalise a codec spelling: strip surrounding space and lower-case."""
+    return codec.strip().lower()
 
 
 def _bump(reasons, code):
     reasons[code] = reasons.get(code, 0) + 1
 
 
-def _number(text):
-    try:
-        return int(text)
-    except ValueError:
-        return 0
+def check_line(line):
+    """Validate one raw line.
+
+    Returns ``(record, "")`` for an accepted line (the record carries no
+    ``id`` yet) or ``(None, reason_code)`` for a refused line.
+    """
+    if not isinstance(line, str):
+        return None, REASON_FIELDS
+    parts = line.strip().split("|")
+    if len(parts) != 6:
+        return None, REASON_FIELDS
+
+    seg, codec_text, w_text, h_text, fps_text, ms_text = parts
+
+    if not KEY_RE.match(seg):
+        return None, REASON_KEY
+
+    codec = clean_codec(codec_text)
+    if codec not in CODEC_SET:
+        return None, REASON_CODEC
+
+    if not DIGITS_RE.match(w_text) or not DIGITS_RE.match(h_text):
+        return None, REASON_DIMENSIONS
+    w, h = int(w_text), int(h_text)
+    if w % 2 or h % 2 or not (W_MIN <= w <= W_MAX) or not (H_MIN <= h <= H_MAX):
+        return None, REASON_DIMENSIONS
+
+    if not DIGITS_RE.match(fps_text):
+        return None, REASON_FPS
+    fps = int(fps_text)
+    if fps not in FPS_SET:
+        return None, REASON_FPS
+
+    if not DIGITS_RE.match(ms_text):
+        return None, REASON_DURATION
+    ms = int(ms_text)
+    if not (MS_MIN <= ms <= MS_MAX):
+        return None, REASON_DURATION
+
+    return {
+        "seg": seg,
+        "codec": codec,
+        "w": w,
+        "h": h,
+        "fps": fps,
+        "ms": ms,
+    }, ""
 
 
 def parse_lines(lines, meter=None):
-    """Split raw lines into records.
+    """Split and validate raw manifest lines.
 
-    Returns ``(records, reasons)``.  ``reasons`` maps a short code to the number
-    of lines dropped for it; ids are assigned in acceptance order starting at 0.
+    Returns ``(records, reasons)``.  ``reasons`` maps a short code to the
+    number of lines dropped for it; ids are assigned in acceptance order
+    starting at 0.
     """
     meter = meter if meter is not None else Meter()
     records = []
     reasons = {}
     for line in lines:
         meter.charge(1)
-        text = line.strip()
-        parts = text.split("|")
-        if len(parts) != 6:
-            _bump(reasons, "bad_fields")
+        payload, code = check_line(line)
+        if payload is None:
+            _bump(reasons, code)
             continue
-        meter.charge(2)
-        seg, codec, w_text, h_text, fps_text, ms_text = parts
-        records.append(
-            {
-                "id": len(records),
-                                "id": len(records),
-                "seg": seg,
-                "codec": clean_codec(codec),
-                "w": _number(w_text),
-                "h": _number(h_text),
-                "fps": _number(fps_text),
-                "ms": _number(ms_text),
-            }
-        )
+        payload["id"] = len(records)
+        records.append(payload)
     return records, reasons

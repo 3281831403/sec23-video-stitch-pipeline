@@ -1,14 +1,19 @@
 """Request validation and result assembly.
 
-Validation is kept shallow on purpose: the caller is the planning entry point,
-the profile table already types the target, and a deep check would duplicate the
-work.
+A request is exactly three keys: ``profile`` (one of the canvas names in
+:mod:`stitchp.index`), ``min_score`` (a plain int in ``0..SCORE_MAX``) and
+``limit`` (a plain int in ``1..LIMIT_MAX``).  Bools, floats, strings, extra
+keys and missing keys are all refused; a refused request costs no work and
+leaves no trace on the state.
 
-Assembly walks the segment table, orders the result best first and trims it to
-the limit before the score floor is applied, so a floor never has to look at
-more entries than the caller asked for.
+Assembly walks the posting list of the requested canvas, keeps segments that
+actually feed it, applies the score floor, orders the result best first with
+the segment id as the tie breaker and trims to the limit only after the floor
+has been applied -- exactly the order of the independent reference reader.
 
-One unit is charged per segment examined.
+Accounting is deliberately sparse: one unit per cache miss (the request touch)
+plus one unit per emitted hit.  A cached answer is handed back without any
+charge, which is what makes a same-batch replay cheap and identical.
 """
 
 from __future__ import annotations
@@ -16,20 +21,32 @@ from __future__ import annotations
 from . import Meter
 from . import index as index_mod
 
-SCORE_MAX = 1000
+SCORE_MAX = index_mod.SCORE_MAX
 LIMIT_MAX = 50
 
 _FIELDS = ("profile", "min_score", "limit")
+_FIELD_SET = frozenset(_FIELDS)
+
+
+def _plain_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
 
 
 def validate(spec):
     """Return ``(ok, reason)`` for a request."""
     if not isinstance(spec, dict):
         return False, "bad_spec"
-    if "profile" not in spec or "min_score" not in spec or "limit" not in spec:
+    if frozenset(spec.keys()) != _FIELD_SET:
         return False, "bad_keys"
-    if spec["profile"] not in index_mod.PROFILE_BY_NAME:
+    name = spec["profile"]
+    if not isinstance(name, str) or name not in index_mod.PROFILE_BY_NAME:
         return False, "bad_target"
+    floor = spec["min_score"]
+    if not _plain_int(floor) or not 0 <= floor <= SCORE_MAX:
+        return False, "bad_min_score"
+    limit = spec["limit"]
+    if not _plain_int(limit) or not 1 <= limit <= LIMIT_MAX:
+        return False, "bad_limit"
     return True, ""
 
 
@@ -37,26 +54,45 @@ def _hit(record, name, score):
     return {
         "id": record["seg"],
         "profile": name,
-        "quality": round(float(score), 3),
-        "fps": record["fps"],
+        "quality": int(score),
+        "fps": int(record["fps"]),
     }
 
 
-def run(index, cache, spec, meter=None):
-    """Assemble the hits for one request."""
-    meter = meter if meter is not None else Meter()
-    name = spec["profile"]
-    limit = spec["limit"]
-    floor = spec["min_score"]
+def _assemble(index, name, floor, limit):
+    """Build the reference-exact ordered hit list for one valid request."""
     tgt = index_mod.PROFILE_BY_NAME[name]
+    records = index["records"]
+    rows = []
+    for record_id in index["postings"][name]:
+        record = records[record_id]
+        if not index_mod.feeds(record, tgt):
+            continue
+        score = index_mod.score_of(record, tgt)
+        if score < floor:
+            continue
+        rows.append((score, record))
+    rows.sort(key=lambda pair: (-pair[0], pair[1]["seg"]))
+    return [_hit(record, name, score) for score, record in rows[:limit]]
+
+
+def run(index, cache, spec, meter=None):
+    """Assemble the hits for one request.
+
+    Returns the hit list, or ``None`` when the request fails validation (the
+    caller turns that into an ``ok: False`` envelope without touching state).
+    """
+    meter = meter if meter is not None else Meter()
+    ok, _reason = validate(spec)
+    if not ok:
+        return None
 
     hits = cache.get(spec)
     if hits is None:
-        hits = []
-        for record in index["records"]:
-            meter.charge(1)
-            hits.append(_hit(record, name, index_mod.score_of(record, tgt)))
+        meter.charge(1)
+        hits = _assemble(
+            index, spec["profile"], spec["min_score"], spec["limit"]
+        )
+        meter.charge(len(hits))
         cache.put(spec, hits)
-    hits.sort(key=lambda hit: -hit["quality"])
-    del hits[limit:]
-    return [hit for hit in hits if hit["quality"] >= floor]
+    return hits
